@@ -120,3 +120,93 @@ fn normalize(path: &Path) -> PathBuf {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("vx-policy-test-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn normalize_drops_current_and_resolves_parent_components_lexically() {
+        assert_eq!(normalize(Path::new("a/./b/../c")), Path::new("a").join("c"));
+        assert_eq!(normalize(Path::new("a/b/../../c")), PathBuf::from("c"));
+        assert_eq!(normalize(Path::new("a/..")), PathBuf::new());
+        let abs = std::env::temp_dir().join("vx-policy").join("a").join("..");
+        assert_eq!(normalize(&abs), std::env::temp_dir().join("vx-policy"));
+    }
+
+    #[test]
+    fn resolve_canonicalizes_the_existing_prefix_and_reappends_the_missing_tail() {
+        let tmp = TempDir::new("resolve");
+        let real = tmp.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let missing = real.join("missing").join("deeper");
+        let resolved = resolve(&missing).unwrap();
+        let canonical_real = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(resolved, canonical_real.join("missing").join("deeper"));
+        let existing = resolve(&real).unwrap();
+        assert_eq!(existing, canonical_real);
+    }
+
+    #[test]
+    fn paths_without_any_marker_are_allowed_outside_the_repository() {
+        let tmp = TempDir::new("outside");
+        let outside = tmp.0.join("output").join("nested");
+        assert!(ensure_outside_repo(&outside).is_ok());
+        assert!(ensure_outside_repo(&tmp.0).is_ok());
+    }
+
+    #[test]
+    fn an_ancestor_marker_rejects_existing_and_not_yet_created_paths() {
+        let tmp = TempDir::new("marked");
+        let marker = tmp.0.join(ROOT_MARKER);
+        std::fs::write(&marker, b"").unwrap();
+        let sub = tmp.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let canonical_root = std::fs::canonicalize(&tmp.0).unwrap();
+
+        for path in [tmp.0.clone(), sub.clone(), sub.join("new").join("deep")] {
+            match ensure_outside_repo(&path) {
+                Err(PolicyError::InsideRepo { path: got, root }) => {
+                    assert_eq!(got, path);
+                    assert_eq!(root, canonical_root);
+                }
+                other => panic!("expected InsideRepo for {path:?}, got {other:?}"),
+            }
+        }
+
+        let sibling = TempDir::new("sibling");
+        let sibling_sub = sibling.0.join("sub");
+        std::fs::create_dir_all(&sibling_sub).unwrap();
+        assert!(ensure_outside_repo(&sibling_sub).is_ok());
+    }
+
+    #[test]
+    fn the_crate_source_directory_is_rejected() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        match ensure_outside_repo(manifest) {
+            Err(PolicyError::InsideRepo { path, root }) => {
+                assert_eq!(path, manifest);
+                assert!(root.join(ROOT_MARKER).is_file());
+            }
+            other => panic!("expected InsideRepo for the source tree, got {other:?}"),
+        }
+    }
+}
